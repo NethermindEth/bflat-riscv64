@@ -671,12 +671,27 @@ zkvm_emit(FILE *f, const char *s, int n)
     return n;
 }
 
+/*@ // n copies of c, the padding of a field.
+    requires \valid(f);
+    requires n >= 0;
+    assigns *f;
+*/
+static void
+zkvm_pad(FILE *f, int c, int n)
+{
+    /*@ loop invariant 0 <= n;
+        loop assigns n, *f;
+        loop variant n;
+    */
+    for (; n > 0; n--)
+        fputc(c, f);
+}
+
 /*@ // Shallow contract: full printf semantics is out of scope for ACSL
     // (variadic arguments and the opaque FILE stream). The properties that
     // matter to callers: the format string is only read, the character
     // count is non-negative, and no floating-point value is ever touched
-    // (float conversions consume an integer register slot and emit
-    // "<float>"). The count is -1 when it would not fit in an int, as
+    // (float conversions skip their argument and emit "<float>"). The count is -1 when it would not fit in an int, as
     // musl returns with EOVERFLOW.
     requires \valid(f);
     requires valid_read_string(fmt);
@@ -738,10 +753,17 @@ __wrap_vfprintf(FILE *f, const char *fmt, va_list ap)
             }
         }
 
-        int lng = 0; /* 0=int,1=long,2=long long */
+        /* The argument's size: 0 = int, 1 = long, 2 = long long. size_t
+         * and ptrdiff_t are long-sized on both ABIs, intmax_t is long long.
+         * Each conversion reads the type that was passed: on riscv64 an int
+         * argument is sign-extended in its slot, unsigned ones too, so
+         * reading it as a long would misprint every value with bit 31 set;
+         * on riscv32 a size_t read as a long long would take two slots. */
+        int lng = 0;
         for (;;) {
             if (*p == 'l') { lng++; p++; }
-            else if (*p == 'z' || *p == 'j' || *p == 't') { lng = 2; p++; }
+            else if (*p == 'z' || *p == 't') { lng = 1; p++; }
+            else if (*p == 'j') { lng = 2; p++; }
             else if (*p == 'h') { p++; }
             else break;
         }
@@ -767,7 +789,9 @@ __wrap_vfprintf(FILE *f, const char *fmt, va_list ap)
                 break;
             }
             case 'd': case 'i': {
-                long long v = (lng >= 2) ? va_arg(ap, long long) : (long long)va_arg(ap, long);
+                long long v = (lng >= 2) ? va_arg(ap, long long)
+                            : (lng == 1) ? (long long)va_arg(ap, long)
+                            : (long long)va_arg(ap, int);
                 unsigned long long m;
                 if (v < 0) { sign = '-'; m = (unsigned long long)(-(v + 1)) + 1ULL; }
                 else { m = (unsigned long long)v; if (plus) sign = '+'; else if (space) sign = ' '; }
@@ -783,7 +807,9 @@ __wrap_vfprintf(FILE *f, const char *fmt, va_list ap)
                 else if (conv == 'X') { base = 16; digits = "0123456789ABCDEF"; }
                 else if (conv == 'o') base = 8;
                 if (conv == 'p') { base = 16; alt = 1; m = (unsigned long long)(uintptr_t)va_arg(ap, void *); }
-                else m = (lng >= 2) ? va_arg(ap, unsigned long long) : (unsigned long long)va_arg(ap, unsigned long);
+                else m = (lng >= 2) ? va_arg(ap, unsigned long long)
+                       : (lng == 1) ? (unsigned long long)va_arg(ap, unsigned long)
+                       : (unsigned long long)va_arg(ap, unsigned int);
                 char *e = buf + sizeof(buf); char *b = e;
                 do { *--b = digits[m % base]; m /= (unsigned)base; } while (m);
                 if (alt && base == 16) { *--b = (conv == 'X') ? 'X' : 'x'; *--b = '0'; }
@@ -791,7 +817,10 @@ __wrap_vfprintf(FILE *f, const char *fmt, va_list ap)
                 break;
             }
             case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A':
-                (void)va_arg(ap, long long); /* consume the (integer-register) double slot */
+                /* Skip the double: va_arg only advances past its slot (it
+                 * arrives in integer registers under the soft-float ABI), so
+                 * no floating-point instruction is involved. */
+                (void)va_arg(ap, double);
                 out = "<float>"; outlen = 7;
                 break;
             default:
@@ -807,11 +836,14 @@ __wrap_vfprintf(FILE *f, const char *fmt, va_list ap)
         if (bodylen + pad > INT_MAX - total)
             goto overflow;
 
-        if (!left && !zero) { while (pad-- > 0) { fputc(' ', f); total++; } }
-        if (sign) { fputc(sign, f); total++; }
-        if (!left && zero) { while (pad-- > 0) { fputc('0', f); total++; } }
-        total += zkvm_emit(f, out, outlen);
-        if (left) { while (pad-- > 0) { fputc(' ', f); total++; } }
+        /* One of the three paddings applies: right-aligned with spaces or
+         * zeros, or left-aligned. */
+        if (!left && !zero) zkvm_pad(f, ' ', pad);
+        if (sign) fputc(sign, f);
+        if (!left && zero) zkvm_pad(f, '0', pad);
+        zkvm_emit(f, out, outlen);
+        if (left) zkvm_pad(f, ' ', pad);
+        total += bodylen + pad;
     }
 
     return total;
