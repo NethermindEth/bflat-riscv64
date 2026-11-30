@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """ACSL contract gate for src/bflat/modules.
 
-Two checks over every C module (module.c):
+Two checks over every C module (module.c), once for each arch its manifest
+builds it for, with that arch's machdep (verify/machdep_rv64.yaml,
+verify/machdep_rv32.yaml) and the manifest's cflags, as run_wp_all.sh:
   1. Parse: the file, including its ACSL annotations, must go through
      Frama-C without errors. Annotations living inside macro bodies (nofp)
      require comment-preserving preprocessing, hence -cpp-extra-args=-CC.
@@ -15,9 +17,8 @@ C++ modules (Frama-C proper does not parse C++) and assembly modules are
 out of scope; they are listed in SKIPPED for visibility.
 
 Local run (needs docker):
-  docker run --rm --platform linux/amd64 -v "$PWD:/w" -w /w debian:bookworm \
-    bash -c "apt-get update -qq && apt-get install -y -qq frama-c-base gcc \
-             python3 >/dev/null && python3 src/bflat/scripts/check_acsl.py"
+  docker run --rm -v "$PWD":/w -w /w framac/frama-c:30.0 \
+    python3 src/bflat/scripts/check_acsl.py
 """
 
 import re
@@ -25,9 +26,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-MODULES_DIR = Path(__file__).resolve().parent.parent / "modules"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+MODULES_DIR = SCRIPTS_DIR.parent / "modules"
 
-FRAMA_C_ARGS = ["-cpp-extra-args=-CC", "-machdep", "gcc_x86_64"]
+sys.path.insert(0, str(SCRIPTS_DIR))
+from module_flags import flags as module_flags  # noqa: E402
+
+MACHDEPS = {
+    "riscv64": SCRIPTS_DIR / "verify" / "machdep_rv64.yaml",
+    "riscv32": SCRIPTS_DIR / "verify" / "machdep_rv32.yaml",
+}
 
 # Modules Frama-C cannot process: C++ (needs Frama-Clang) and assembly.
 SKIPPED = {
@@ -39,17 +47,19 @@ SKIPPED = {
 }
 
 
-def run_frama_c(extra: list, source: Path) -> subprocess.CompletedProcess:
+def run_frama_c(extra: list, source: Path, arch: str) -> subprocess.CompletedProcess:
+    cflags = " ".join(module_flags(source.parent, source.name, arch) or [])
     return subprocess.run(
-        ["frama-c", *FRAMA_C_ARGS, *extra, str(source)],
+        ["frama-c", f"-cpp-extra-args=-CC {cflags}", "-machdep", str(MACHDEPS[arch]),
+         *extra, str(source)],
         capture_output=True,
         text=True,
     )
 
 
-def defined_functions(source: Path) -> list:
+def defined_functions(source: Path, arch: str) -> list:
     """Names of functions DEFINED in the file, from frama-c -metrics."""
-    proc = run_frama_c(["-metrics"], source)
+    proc = run_frama_c(["-metrics"], source, arch)
     if proc.returncode != 0:
         raise RuntimeError(f"frama-c -metrics failed:\n{proc.stdout}{proc.stderr}")
     out = proc.stdout
@@ -77,10 +87,10 @@ def defined_functions(source: Path) -> list:
     return names
 
 
-def annotated_functions(source: Path, names: list) -> set:
+def annotated_functions(source: Path, names: list, arch: str) -> set:
     """Subset of `names` whose definition/declaration in the normalized AST
     is directly preceded by a spec block."""
-    proc = run_frama_c(["-print"], source)
+    proc = run_frama_c(["-print"], source, arch)
     if proc.returncode != 0:
         raise RuntimeError(f"frama-c -print failed:\n{proc.stdout}{proc.stderr}")
     text = proc.stdout
@@ -98,46 +108,50 @@ def annotated_functions(source: Path, names: list) -> set:
 
 def main() -> int:
     failures = []
-    print(f"{'module':<16} {'defined':>8} {'annotated':>10}  status")
-    print("-" * 50)
+    print(f"{'module':<16} {'arch':<8} {'defined':>8} {'annotated':>10}  status")
+    print("-" * 60)
 
     for moddir in sorted(MODULES_DIR.iterdir()):
         if not moddir.is_dir():
             continue
         name = moddir.name
         if name in SKIPPED:
-            print(f"{name:<16} {'-':>8} {'-':>10}  skipped ({SKIPPED[name]})")
+            print(f"{name:<16} {'-':<8} {'-':>8} {'-':>10}  skipped ({SKIPPED[name]})")
             continue
         source = moddir / "module.c"
         if not source.exists():
-            print(f"{name:<16} {'-':>8} {'-':>10}  skipped (no module.c)")
+            print(f"{name:<16} {'-':<8} {'-':>8} {'-':>10}  skipped (no module.c)")
             continue
 
-        # 1. Parse gate.
-        proc = run_frama_c([], source)
-        errors = [
-            ln
-            for ln in (proc.stdout + proc.stderr).splitlines()
-            if re.search(r"error|fatal|abort", ln, re.I)
-        ]
-        if proc.returncode != 0 or errors:
-            failures.append(f"{name}: Frama-C parse failed")
-            detail = "\n    ".join(errors[:10]) or proc.stderr.strip()[:500]
-            print(f"{name:<16} {'-':>8} {'-':>10}  PARSE FAIL\n    {detail}")
-            continue
+        for arch in MACHDEPS:
+            if module_flags(moddir, source.name, arch) is None:
+                continue
 
-        # 2. Coverage gate.
-        defined = defined_functions(source)
-        annotated = annotated_functions(source, defined)
-        missing = sorted(set(defined) - annotated)
-        status = "ok" if not missing else "MISSING CONTRACTS"
-        print(f"{name:<16} {len(defined):>8} {len(annotated):>10}  {status}")
-        if missing:
-            failures.append(f"{name}: functions without ACSL contracts: {', '.join(missing)}")
-            for fn in missing:
-                print(f"    missing: {fn}")
+            # 1. Parse gate.
+            proc = run_frama_c([], source, arch)
+            errors = [
+                ln
+                for ln in (proc.stdout + proc.stderr).splitlines()
+                if re.search(r"error|fatal|abort", ln, re.I)
+            ]
+            if proc.returncode != 0 or errors:
+                failures.append(f"{name} ({arch}): Frama-C parse failed")
+                detail = "\n    ".join(errors[:10]) or proc.stderr.strip()[:500]
+                print(f"{name:<16} {arch:<8} {'-':>8} {'-':>10}  PARSE FAIL\n    {detail}")
+                continue
 
-    print("-" * 50)
+            # 2. Coverage gate.
+            defined = defined_functions(source, arch)
+            annotated = annotated_functions(source, defined, arch)
+            missing = sorted(set(defined) - annotated)
+            status = "ok" if not missing else "MISSING CONTRACTS"
+            print(f"{name:<16} {arch:<8} {len(defined):>8} {len(annotated):>10}  {status}")
+            if missing:
+                failures.append(f"{name} ({arch}): functions without ACSL contracts: {', '.join(missing)}")
+                for fn in missing:
+                    print(f"    missing: {fn}")
+
+    print("-" * 60)
     if failures:
         print("FAILED:")
         for f in failures:

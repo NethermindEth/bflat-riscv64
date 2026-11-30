@@ -49,50 +49,26 @@ env:
 jobs:
   acsl_check:
     runs-on: ubuntu-latest
-    # debian:bookworm, not ubuntu: frama-c was dropped from Ubuntu's recent
-    # archives; bookworm ships it as frama-c-base (25.0, CLI-only).
-    container:
-      image: debian:bookworm
     name: ACSL contract gate (Frama-C)
     steps:
-      - name: Install Frama-C
-        run: |
-          apt-get update
-          apt-get install -y frama-c-base gcc python3
-
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      # Every function defined in src/bflat/modules/*/module.c must parse
-      # under Frama-C (including annotations inside macro bodies, hence the
-      # comment-preserving -CC preprocessing) and carry an ACSL contract.
-      - name: Check ACSL contracts on native modules
-        run: python3 src/bflat/scripts/check_acsl.py
-
-  eh_proof:
-    runs-on: ubuntu-latest
-    name: Formal proof of the eh module (Frama-C WP + Eva)
-    steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-
-      # The Debian package is CLI-only and ships no provers, so the proof
-      # runs in the upstream image (WP with Alt-Ergo, plus Eva).
       - name: Pull Frama-C image
         run: docker pull framac/frama-c:30.0
 
-      # WP discharges every contract of the code that builds the synthetic
-      # program headers (RTE included); Eva then runs the module end to end
-      # in both image shapes and must report zero alarms.
-      - name: Run WP + Eva
+      # Every function defined in src/bflat/modules/*/module.c must parse
+      # under Frama-C for riscv64 and riscv32 (including annotations inside
+      # macro bodies, hence the comment-preserving -CC preprocessing) and
+      # carry an ACSL contract.
+      - name: Check ACSL contracts on native modules
         run: |
-          chmod +x src/bflat/modules/eh/verify/run_wp.sh
           docker run --rm -v "$PWD":/work -w /work framac/frama-c:30.0 \
-            src/bflat/modules/eh/verify/run_wp.sh
+            python3 src/bflat/scripts/check_acsl.py
 
   wp_proof:
     runs-on: ubuntu-latest
-    name: Formal proof of the module contracts (Frama-C WP)
+    name: Formal proof of the modules (Frama-C WP + Eva)
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -100,14 +76,23 @@ jobs:
       - name: Pull Frama-C image
         run: docker pull framac/frama-c:30.0
 
-      # WP with RTE guards over every C module as a whole file: every goal
-      # of every contract, loop invariant and runtime-error guard must be
-      # proved (src/bflat/scripts/run_wp_all.sh).
+      # WP with RTE guards over every C module as a whole file, for riscv64
+      # and riscv32: every goal of every contract, loop invariant and
+      # runtime-error guard must be proved (src/bflat/scripts/run_wp_all.sh).
       - name: Run WP
         run: |
           chmod +x src/bflat/scripts/run_wp_all.sh
           docker run --rm -v "$PWD":/work -w /work framac/frama-c:30.0 \
             src/bflat/scripts/run_wp_all.sh
+
+      # Eva over the drivers of verify/eva.list, for what WP leaves to it:
+      # no alarm and no unknown property, on both archs
+      # (src/bflat/scripts/run_eva_all.sh).
+      - name: Run Eva
+        run: |
+          chmod +x src/bflat/scripts/run_eva_all.sh
+          docker run --rm -v "$PWD":/work -w /work framac/frama-c:30.0 \
+            src/bflat/scripts/run_eva_all.sh
 
   csharp_analyzers:
     runs-on: ubuntu-latest
@@ -190,7 +175,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ubuntu:26.04
-    name: CBMC allocator proof
+    name: CBMC proofs (allocator, bit facts)
     steps:
       - name: Install CBMC
         run: |

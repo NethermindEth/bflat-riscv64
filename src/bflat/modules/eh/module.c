@@ -203,6 +203,9 @@ zk_eh_index_size(const char *hdr, uintptr_t size)
     // not position independent, so dlpi_addr is 0 and the vaddrs are
     // absolute; dlpi_phnum matches what the fill reported.
     requires \valid(info);
+    // The caller's block is not this module's phdr storage; on riscv32 both
+    // are uint32_t words, which only this tells apart.
+    requires \separated(info, &zk_eh_phdrs[0 .. 1]);
     // The header's first byte is readable even when the section is empty:
     // the symbol still points into the image.
     requires \valid_read(&__eh_frame_hdr_start[0]);

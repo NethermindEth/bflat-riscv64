@@ -4,5 +4,6 @@
 # void *, hence Typed+cast.
 -wp-literals -wp-auto=wp:range -wp-model Typed+cast -wp-prover alt-ergo,z3,cvc4
 # noos_main calls the constructors through the linker's init array, whose
-# bounds are two unrelated symbols to WP.
+# bounds are two unrelated symbols to WP. Eva covers it
+# (verify/eva_main.c, run by run_eva_all.sh).
 -wp-skip-fct noos_main

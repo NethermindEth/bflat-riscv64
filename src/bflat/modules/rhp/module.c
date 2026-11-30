@@ -135,11 +135,19 @@ static ee_alloc_context *alloc_context;
     logic integer array_size(integer component, integer length, integer base) =
         (component * length + base + 7) & (uintptr_t)~7;
 
-    // Clearing the low three bits takes at most 7 away. No prover relates
-    // a bit mask to magnitude, so this lemma is left out of the proof
-    // (rhp/verify/wp.opts); it is plain machine arithmetic.
+    // Bit facts, which no prover of the image relates to magnitude: WP
+    // takes them as given (rhp/verify/wp.opts), and CBMC proves them for
+    // every value of a 32- and a 64-bit uintptr_t
+    // (tests/verify/verify_bits.c).
+    // Clearing the low three bits takes at most 7 away.
     lemma round_down_8:
       \forall integer v; 0 <= v <= UINTPTR_MAX ==> v - 7 <= (v & (uintptr_t)~7);
+    // Rounding up to 8 bytes, as OBJECT_SIZE does on riscv32, covers the
+    // size and adds at most 7, when the sum does not wrap.
+    lemma round_up_8:
+      \forall integer v; 0 <= v <= UINTPTR_MAX - 7 ==>
+        v <= ((v + 7) & ~(uintptr_t)7) <= v + 7 &&
+        ((v + 7) & ~(uintptr_t)7) == (uintptr_t)((uintptr_t)(v + 7) & (uintptr_t)~(uintptr_t)7);
 */
 
 /*@ terminates \true;
@@ -231,6 +239,10 @@ bump_alloc(ee_alloc_context *ctx, uintptr_t size, uint8_t **obj)
     // size always has room for.
     requires \valid_read((const uint32_t *)((const uint8_t *)pEEType + 4));
     requires base_size(pEEType) >= sizeof(void *);
+    // OBJECT_SIZE rounds the base size up in a uintptr_t on riscv32: a base
+    // size within 7 of 2^32 would wrap to a block too small for the object.
+    // The runtime's base sizes are far below.
+    requires base_size(pEEType) <= UINTPTR_MAX - 7;
     requires alloc_state;
     terminates \true;
     exits \true;
@@ -376,6 +388,8 @@ extern void __real_RhAllocateNewArray(const void *pEEType, uint32_t numElements,
     requires \valid_read((const uint32_t *)pEEType + (0 .. 1));
     requires \valid_read((const uint32_t *)((const uint8_t *)pEEType + 4));
     requires base_size(pEEType) >= sizeof(void *);
+    // As for __wrap_RhpNewFast: OBJECT_SIZE must not wrap.
+    requires base_size(pEEType) <= UINTPTR_MAX - 7;
     requires \valid(pResult);
     requires alloc_state;
     requires \separated(pResult, thread_alloc_context);
@@ -429,8 +443,20 @@ __wrap_RhAllocateNewObject(const void *pEEType, uint32_t flags, void **pResult)
     requires \valid_read((const uint16_t *)pEEType);
     requires \valid_read((const uint32_t *)((const uint8_t *)pEEType + 4));
     requires base_size(pEEType) >= 2 * sizeof(void *);
+    // The bump size, component size times length plus base size, must not
+    // wrap a 32-bit uintptr_t: the length is at most MAX_BUMP_ARRAY_LENGTH,
+    // so component times length is at most 0xffff0000, which leaves 0xfff8
+    // for the base size and the rounding. An array's base size is the
+    // header of a vector or of a multi-dimensional array, a few hundred
+    // bytes at most.
+    requires base_size(pEEType) <= 0xfff8;
     requires \valid(pResult);
     requires alloc_state;
+    // The MethodTable is in the image, not in the GC's budget, so stamping
+    // the new array does not change the sizes it was computed from.
+    requires \separated((const uint8_t *)pEEType + (0 .. 7),
+                        thread_alloc_context->alloc_ptr +
+                        (0 .. budget(thread_alloc_context) - 1));
     requires \separated(pResult, thread_alloc_context);
     requires \separated(pResult, thread_alloc_context->alloc_ptr +
                                   (0 .. budget(thread_alloc_context) - 1));
@@ -468,6 +494,7 @@ __wrap_RhAllocateNewArray(const void *pEEType, uint32_t numElements,
             bind_alloc_context();
             ctx = alloc_context;
         }
+        //@ assert 0 <= component_size(pEEType) * numElements <= 0xffff * MAX_BUMP_ARRAY_LENGTH;
         if (bump_alloc(ctx, (*(const uint16_t *)pEEType * (uintptr_t)numElements +
                              *(const uint32_t *)((const uint8_t *)pEEType + 4) + 7) & ~(uintptr_t)7, &obj)) {
             ((const void **)obj)[0] = pEEType;

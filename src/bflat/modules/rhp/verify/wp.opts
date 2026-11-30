@@ -9,6 +9,7 @@
 # module cannot state: no generated assigns, so WP assumes they write
 # anything.
 -generated-spec-custom assigns:skip
-# (v & ~7) >= v - 7: no prover gets the bit fact.
--wp-prop=-round_down_8
 -wp-prover alt-ergo,z3,cvc4
+# The bit facts round_down_8 and round_up_8: no prover relates a mask to
+# magnitude; CBMC proves them (tests/verify/verify_bits.c).
+-wp-prop=-round_down_8,-round_up_8

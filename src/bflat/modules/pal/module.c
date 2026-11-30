@@ -20,9 +20,12 @@
 #ifdef __FRAMAC__
 /* For the analysis both bounds are the ends of one object: WP has no model
  * for the distance between two unrelated symbols, nor for the validity of
- * an unsized array. No proof depends on the size. */
+ * an unsized array. No proof depends on the size. The object is 8-byte
+ * words, as the heap is 8-byte aligned: with plain char unsigned, as on
+ * RISC-V, a char array would make the casts to uint8_t * of the contracts
+ * no-ops, and WP then no longer relates the heap's bounds across calls. */
 #define ZK_FRAMAC_HEAP_SIZE 0x100000
-extern char zk_framac_heap[ZK_FRAMAC_HEAP_SIZE];
+extern uint64_t zk_framac_heap[ZK_FRAMAC_HEAP_SIZE / 8];
 #define _kernel_heap_bottom ((const char *)zk_framac_heap)
 #define _kernel_heap_top ((const char *)zk_framac_heap + ZK_FRAMAC_HEAP_SIZE)
 #else
@@ -30,6 +33,16 @@ extern const char _kernel_heap_bottom[];
 extern const char _kernel_heap_top[];
 #endif
 #endif
+
+/*@ // Clearing the low bits of x below a power of two a leaves a multiple
+    // of a. A bit fact no prover of the image relates to %: WP takes it as
+    // given (pal/verify/wp.opts), and CBMC proves it for every value of a
+    // 32- and a 64-bit uintptr_t (tests/verify/verify_bits.c).
+    lemma pow2_round_down:
+      \forall integer x, a;
+        0 <= x <= UINTPTR_MAX && 0 < a <= UINTPTR_MAX && (a & (a - 1)) == 0 ==>
+          (((uintptr_t)~(a - 1)) & x) % a == 0;
+*/
 
 /*@ // String-literal facts the provers do not find on their own: the length
     // of a one-character string, and that a readable object whose last byte
@@ -1101,8 +1114,7 @@ __wrap_sysconf(int n)
     // the returned pointer; free() is a no-op, so the lost prefix leaks by
     // design. Callers pass power-of-two alignments (C11 aligned_alloc
     // contract); the rounding mask is only meaningful for those.
-    // pow2_rounding is a bitwise fact (x & ~(a - 1) is a multiple of a
-    // power of two a) that WP's provers do not establish.
+    // pow2_rounding follows from the lemma pow2_round_down.
     requires align <= 8 || (align & (align - 1)) == 0;
     requires zk_heap_state;
     assigns g_zk_bump_ptr;
