@@ -1,0 +1,3 @@
+# noos_main walks the constructor array between two linker symbols
+# (verify/wp.opts).
+eva_main.c

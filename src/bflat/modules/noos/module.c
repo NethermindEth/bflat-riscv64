@@ -1266,9 +1266,12 @@ extern int uBootstrap_main(int argc, char *argv[]);
  * what the module defines; musl's __init_tls is diverted onto it. */
 extern void *__wrap___init_tls(unsigned long *aux);
 
-/* Placed by each target's linker script, as PROVIDE_HIDDEN. */
+/* Placed by each target's linker script, as PROVIDE_HIDDEN. The Eva driver
+ * (verify/eva_main.c) re-points them at a local array first. */
+#ifndef ZK_INIT_ARRAY_SYMBOLS_DEFINED
 extern void (*__init_array_start[])(void);
 extern void (*__init_array_end[])(void);
+#endif
 
 /*@ // Initialises the thread pointer, runs the constructors and calls the
     // guest. Unlike noos_start_main this one RETURNS: the caller decides how

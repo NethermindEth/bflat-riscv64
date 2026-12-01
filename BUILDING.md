@@ -142,23 +142,23 @@ These are the checks that CI runs, plus the ZisK tests that need `ziskemu`.
 
 **ACSL contracts.** Each function in the C modules has a Frama-C contract.
 The check fails when a module does not parse, or when a defined function has
-no contract.
+no contract, for riscv64 or riscv32.
 
 ```console
-$ docker run --rm --platform linux/amd64 -v "$PWD:/w" -w /w debian:bookworm \
-    bash -c "apt-get update -qq && apt-get install -y -qq frama-c-base gcc \
-             python3 >/dev/null && python3 src/bflat/scripts/check_acsl.py"
+$ docker run --rm -v "$PWD":/w -w /w framac/frama-c:30.0 \
+    python3 src/bflat/scripts/check_acsl.py
 ```
 
 The C++ modules have ACSL++ annotations as documentation (Frama-C does not
 parse C++). The assembly modules are not in scope.
 
-**Proof of the `eh` module.** WP proves its contracts, and Eva runs it end to
-end for both shapes of an image:
+**Proof of the modules.** WP proves the contracts of every C module, and Eva
+runs the drivers of each module's `verify/eva.list` over what WP skips, both
+for riscv64 and riscv32:
 
 ```console
 $ docker run --rm -v "$PWD":/w -w /w framac/frama-c:30.0 \
-    src/bflat/modules/eh/verify/run_wp.sh
+    sh -c 'src/bflat/scripts/run_wp_all.sh && src/bflat/scripts/run_eva_all.sh'
 ```
 
 **C# analyzers.** All .NET analyzers are on (`AnalysisMode=All`), and
@@ -217,8 +217,9 @@ Git tracks only the seeds in `tests/fuzz/seeds/<target>/`. The corpus that
 libFuzzer writes goes into `tests/fuzz/out/`, which git ignores. To keep an
 input, copy it into `seeds/`.
 
-**Allocator proof.** CBMC proves the bounds properties for all sizes and all
-reachable states:
+**CBMC proofs.** CBMC proves the allocator's bounds properties for all sizes
+and all reachable states, and the bit facts that the WP proofs take as given
+(`verify_bits.c`) for every 32- and 64-bit value:
 
 ```console
 $ ./src/bflat/modules/tests/verify/run_verify.sh            # needs cbmc

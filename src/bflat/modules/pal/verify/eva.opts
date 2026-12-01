@@ -1,0 +1,3 @@
+# The formatter's parser runs one loop over the format: its paths stay apart
+# for a whole conversion, digit loop included.
+-eva-slevel-function __wrap_vfprintf:300

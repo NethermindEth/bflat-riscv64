@@ -22,6 +22,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -426,10 +427,26 @@ int main(void)
     check_vf("   42", "%5d", 42);
     check_vf("00042", "%05d", 42);
     check_vf("42   ", "%-5d", 42);
+    check_vf("+0042", "%+05d", 42);       /* sign, then the zeros */
+    check_vf("  -42", "%5d", -42);
+    check_vf("-42  ", "%-05d", -42);      /* '-' overrides '0' */
+    check_vf("   ab|", "%5s|", "ab");
+    check_vf("x    7", "x%*d", 5, 7);
     check_vf("+42", "%+d", 42);
     check_vf("<float>", "%f", 3.14);       /* consumed, never formatted */
     check_vf("x=<float>!", "x=%g!", 2.71); /* stream continues after it */
     check_vf("12345678901234", "%zu", (size_t)12345678901234ULL);
+    /* Each conversion reads the type that was passed. An unsigned int with
+     * bit 31 set is sign-extended in its riscv64 slot: read as an unsigned
+     * long it printed as 18446744072414584320. A size_t read as a long long
+     * took two riscv32 slots and shifted the arguments after it. */
+    check_vf("3000000000", "%u", 3000000000u);
+    check_vf("80000000", "%x", 0x80000000u);
+    check_vf("20000000000", "%o", 0x80000000u);
+    check_vf("7 8", "%zu %d", (size_t)7, 8);
+    check_vf("-7 8", "%td %d", (ptrdiff_t)-7, 8);
+    check_vf("-7 8", "%jd %d", (intmax_t)-7, 8);
+    check_vf("<float> 8", "%f %d", 1.5, 8);
     {
         /* fputc side effects flow through the real stream */
         char buf[64];

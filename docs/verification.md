@@ -29,12 +29,12 @@ The "Runs in" column has these values:
 
 | Layer | Runs in | What it proves | What it catches |
 |-------|---------|----------------|-----------------|
-| **ACSL contracts** | CI | Every function in the C modules carries a formal contract and parses under Frama-C | A new function landing without a specification; a module that stops parsing |
-| **WP proof** | CI | Every contract, loop invariant and runtime-error guard of every C module is proved by Frama-C WP (`run_wp_all.sh`); the few functions WP cannot model are named in the module's `verify/wp.opts` with the analysis that covers them | A contract that no longer matches the code; an out-of-bounds access, overflow or undefined operation in a module |
-| **`eh` proof** | CI | The unwinder's synthetic program headers are correct, and the module is free of runtime errors | A wrong or unsafe answer to the lookup that managed exception handling depends on |
+| **ACSL contracts** | CI | Every function in the C modules carries a formal contract and parses under Frama-C, for riscv64 and riscv32 | A new function landing without a specification; a module that stops parsing |
+| **WP proof** | CI | Every contract, loop invariant and runtime-error guard of every C module is proved by Frama-C WP (`run_wp_all.sh`), for each arch the module's manifest builds it for: riscv64 and riscv32, with their machdeps (`scripts/verify/machdep_rv*.yaml`) and the manifest's cflags. The few functions WP cannot model are named in the module's `verify/wp.opts` with the analysis that covers them | A contract that no longer matches the code; an out-of-bounds access, overflow or undefined operation in a module, on either word size |
+| **Eva** | CI | The functions WP skips run free of runtime errors (`run_eva_all.sh`): the drivers of each module's `verify/eva.list` call them with inputs from whole ranges, on both archs. Today: the `eh` dispatcher in each shape of an image, `pal`'s `vfprintf` and `syscall` (they read a `va_list`), and `noos_main` (it walks the linker's constructor array) | A runtime error in code that WP cannot describe; an argument read with the wrong type |
 | **Module unit tests** | CI | Each module function behaves as specified, executing on the real ISA under qemu | Wrong return values, off-by-one stores, broken register contracts |
 | **Fuzzing** | CI | The two input-driven components survive arbitrary input under ASan/UBSan | Memory errors and arithmetic UB in the printf parser and the allocator |
-| **CBMC proof** | CI | The allocator's bounds properties hold for *all* 64-bit sizes | Pointer arithmetic that wraps for inputs no test would think to try |
+| **CBMC proof** | CI | The allocator's bounds properties hold for *all* 64-bit sizes; the bit facts that the WP proofs take as given (`round_down_8`, `round_up_8`, `pow2_round_down`) hold for every 32- and 64-bit value (`tests/verify/verify_bits.c`) | Pointer arithmetic that wraps for inputs no test would think to try; a lemma WP relies on that is false |
 | **C# analyzers** | CI | The driver compiles clean under every .NET analyzer | Dead conditions, leaked handles, ignored results |
 | **Manifest check** | CI | Every module manifest agrees with the JSON schema and with bflat's own parser (`check_manifests.py`, `bflat-modules check`) | A manifest that one reader accepts and the other refuses |
 | **bflat unit tests** | CI | The manifest parser, the package signatures, the `--extlib` resolution, the float-ABI check and the ISA verifier work without a compiler layout (`src/bflat.UnitTests`) | A regression in the driver logic that needs no guest to show |
@@ -59,12 +59,11 @@ unless the table gives a different rule.
 
 | Job | What it does |
 |-----|--------------|
-| ACSL contract gate (Frama-C) | `check_acsl.py` on the C modules |
-| Formal proof of the eh module (Frama-C WP + Eva) | `eh/verify/run_wp.sh` in the `framac/frama-c` image |
-| Formal proof of the module contracts (Frama-C WP) | `scripts/run_wp_all.sh` in the `framac/frama-c:30.0` image |
+| ACSL contract gate (Frama-C) | `check_acsl.py` on the C modules, in the `framac/frama-c:30.0` image |
+| Formal proof of the modules (Frama-C WP + Eva) | `scripts/run_wp_all.sh` and `scripts/run_eva_all.sh` in the `framac/frama-c:30.0` image |
 | C# analyzers | Builds the driver with `-warnaserror`, checks the module manifests, runs `src/bflat.UnitTests` |
 | Fuzz smoke (vfprintf + allocator) | The libFuzzer targets for a short time; a crash is uploaded as an artifact |
-| CBMC allocator proof | `tests/verify/run_verify.sh` |
+| CBMC proofs (allocator, bit facts) | `tests/verify/run_verify.sh` |
 | Module unit tests (riscv64 under qemu) | `modules/tests/run_tests.sh` |
 | Build RISC-V64 on Ubuntu 26.04 | The reusable workflow `build-image.yml`: a matrix of two legs, below. Each builds the modules and bflat, builds the Docker image, runs `bflat --info`, the linux-x64 smoke test, a smoke build for `zisk`, `zisk_sim`, `sp1` and `openvm`, and the unaligned-access check, and pushes the image to GHCR (see the tags below) |
 | Run the Airbender guests | Runs the guests of the riscv32 leg on the Airbender v3 simulator (`AIRBENDER_COMMIT`) |

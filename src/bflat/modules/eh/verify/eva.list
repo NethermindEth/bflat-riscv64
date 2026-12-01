@@ -1,0 +1,9 @@
+# The dispatcher calls the unwinder's callback through a pointer, which WP
+# cannot follow (verify/wp.opts): the drivers run the module end to end in
+# every shape an image can have.
+# Unwind tables kept.
+eva_main.c
+# Stripped by the link: an empty .eh_frame_hdr.
+eva_main_stripped.c
+# Dropped after the link: the range survives without a header.
+eva_main_stripped.c -DEVA_POSTLINK
