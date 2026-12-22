@@ -67,6 +67,18 @@ def prepare_parser():
         "--remove-eh", help="Remove EH sections", action="store_true", default=False
     )
     parser.add_argument(
+        "--pack-eh",
+        help="ELF32 only: pack the unwind tables (.eh_frame_hdr, .eh_frame, .dotnet_eh_table), which "
+             "the linker script places in RAM between __eh_ram_start and __eh_ram_end, into the "
+             ".eh_pack section it reserves at the end of the ROM, as an LZ4 block after three words, the "
+             "packed size, the unpacked size and the format (1: .eh_frame filtered and the index left "
+             "for the guest to rebuild, as eh_filter describes; 0: as linked, when the tables are not "
+             "what format 1 takes); and leave the tables out of the flat image. The guest unpacks them "
+             "before it reads them. Fails if the image then ends past __rom_limit",
+        action="store_true",
+        default=False,
+    )
+    parser.add_argument(
         "--trim-bss", help="Remove .bss section", action="store_true", default=False
     )
     parser.add_argument(
@@ -108,14 +120,279 @@ def prepare_parser():
 # place, on the bytes of the file: --nop-fences and --unsigned-muldiv. lief
 # would rebuild the file, and the flat image of a riscv32 zkVM is the file's
 # load segments as linked.
-ELF32_PASSES = ("nop_fences", "unsigned_muldiv", "unimp_system", "unimp_csr", "remove_eh")
+ELF32_PASSES = ("nop_fences", "unsigned_muldiv", "unimp_system", "unimp_csr", "remove_eh", "pack_eh")
 
-# The sections the unwinder reads; --remove-eh drops them.
+# The sections the unwinder reads; --remove-eh drops them, --pack-eh packs them.
 EH_SECTIONS = (".dotnet_eh_table", ".eh_frame_hdr", ".eh_frame")
 
 
+def lz4_compress(src):
+    """An LZ4 block of src (the format of lz4's LZ4_compress_default), deterministic.
+
+    Matches are found through hash chains of every position, the longest of up to 256
+    candidates within the 64 KiB window, and taken lazily: a match gives way to a longer one
+    at the next position. It ends as the format requires: the last match starts at least 12
+    bytes before the end, and the last 5 bytes are literals.
+    """
+    MIN_MATCH, MF_LIMIT, LAST_LITERALS, MAX_DISTANCE, DEPTH = 4, 12, 5, 65535, 256
+    n = len(src)
+    out = bytearray()
+    head = {}
+    prev = [-1] * n
+    inserted = 0
+    match_limit = n - LAST_LITERALS
+
+    def insert_to(p):
+        nonlocal inserted
+        while inserted < p:
+            key = src[inserted:inserted + MIN_MATCH]
+            prev[inserted] = head.get(key, -1)
+            head[key] = inserted
+            inserted += 1
+
+    def longest(p):
+        insert_to(p)
+        best_len = best_off = 0
+        cand = head.get(src[p:p + MIN_MATCH], -1)
+        depth = DEPTH
+        while cand >= 0 and p - cand <= MAX_DISTANCE and depth:
+            depth -= 1
+            if src[cand + best_len:cand + best_len + 1] == src[p + best_len:p + best_len + 1]:
+                length = 0
+                while p + length < match_limit:
+                    step = min(32, match_limit - p - length)
+                    a = int.from_bytes(src[p + length:p + length + step], "little")
+                    b = int.from_bytes(src[cand + length:cand + length + step], "little")
+                    if a == b:
+                        length += step
+                        continue
+                    x = a ^ b
+                    length += ((x & -x).bit_length() - 1) // 8
+                    break
+                if length > best_len:
+                    best_len, best_off = length, p - cand
+            cand = prev[cand]
+        return (best_len, best_off) if best_len >= MIN_MATCH else (0, 0)
+
+    def length_bytes(v):
+        while v >= 255:
+            out.append(255)
+            v -= 255
+        out.append(v)
+
+    def sequence(literals, offset, match):
+        lit = len(literals)
+        token = (min(lit, 15) << 4) | (min(match - MIN_MATCH, 15) if match else 0)
+        out.append(token)
+        if lit >= 15:
+            length_bytes(lit - 15)
+        out.extend(literals)
+        if match:
+            out.extend(offset.to_bytes(2, "little"))
+            if match - MIN_MATCH >= 15:
+                length_bytes(match - MIN_MATCH - 15)
+
+    anchor = p = 0
+    while p < n - MF_LIMIT:
+        length, offset = longest(p)
+        if not length:
+            p += 1
+            continue
+        while p + 1 < n - MF_LIMIT:
+            next_length, next_offset = longest(p + 1)
+            if next_length <= length:
+                break
+            p, length, offset = p + 1, next_length, next_offset
+        sequence(src[anchor:p], offset, length)
+        p += length
+        anchor = p
+    sequence(src[anchor:], 0, 0)
+    return bytes(out)
+
+
+def eh_filter(tables, hdr_addr, ef_off, ef_size, base):
+    """The unwind tables in the form that packs best, or (None, reason).
+
+    tables is the RAM image of the tables, linked at base: .eh_frame_hdr at hdr_addr, then
+    .eh_frame at base + ef_off, ef_size bytes. The form (format 1 of the pack):
+      - .eh_frame holds its CIEs, in their order, then its FDEs, sorted by the address of their
+        function as the index is (a stable sort: of two FDEs of one function, the index names the
+        first). Each FDE, in place of its CIE pointer, holds the offset of its CIE in .eh_frame
+        plus one; in place of its function's address, the distance from the end of the function
+        of the FDE before it, zero when the code is contiguous; and in place of its LSDA pointer,
+        the distance from the LSDA of the FDE with one before it.
+      - The index (.eh_frame_hdr after its 12-byte header) is zero.
+    eh_unfilter, which is what the guest's unpacker does, turns it into tables that the
+    unwinder reads as it reads the linked ones: the same CIEs, and for each function the same
+    FDE, now at its place in the sorted order. That this holds is checked here, on these
+    tables, before the form is used.
+    """
+    import struct
+
+    ef = tables[ef_off:ef_off + ef_size]
+    hdr_off = hdr_addr - base
+    version, ptr_enc, count_enc, table_enc = tables[hdr_off:hdr_off + 4]
+    if (version, ptr_enc, count_enc, table_enc) != (1, 0x1B, 0x03, 0x3B):
+        return None, "the index is not version 1 with pcrel sdata4, udata4 and datarel sdata4 encodings"
+    eh_frame_ptr, count = struct.unpack_from("<iI", tables, hdr_off + 4)
+    if (hdr_addr + 4 + eh_frame_ptr) & 0xFFFFFFFF != base + ef_off:
+        return None, "the index does not point to .eh_frame"
+    if hdr_off + 12 + 8 * count > ef_off:
+        return None, "the index overlaps .eh_frame"
+    index = [struct.unpack_from("<ii", tables, hdr_off + 12 + 8 * i) for i in range(count)]
+    index = [((hdr_addr + loc) & 0xFFFFFFFF, (hdr_addr + fde) & 0xFFFFFFFF) for loc, fde in index]
+
+    cies, fdes, p = {}, [], 0
+    while True:
+        if p + 4 > ef_size:
+            return None, ".eh_frame has no terminator"
+        length, = struct.unpack_from("<I", ef, p)
+        if length == 0:
+            break
+        if length % 4 or p + 4 + length > ef_size:
+            return None, f"a record at {p:#x} of .eh_frame is not word-sized"
+        cie_id, = struct.unpack_from("<I", ef, p + 4)
+        record = bytes(ef[p:p + 4 + length])
+        if cie_id == 0:
+            aug_end = record.index(0, 9)
+            aug = record[9:aug_end].decode()
+            if record[8] != 1 or aug not in ("zR", "zLR"):
+                return None, f"a CIE has version {record[8]} and augmentation {aug!r}, not 1 and zR or zLR"
+            q = aug_end + 1
+            for _ in range(2):  # code and data alignment
+                while record[q] & 0x80:
+                    q += 1
+                q += 1
+            q += 1  # return address register
+            aug_len = record[q]
+            if aug_len != len(aug) - 1 or record[q + 1:q + 1 + aug_len] != bytes([0x1B] * aug_len):
+                return None, "a CIE has pointer encodings other than pcrel sdata4"
+            cies[p] = (record, aug == "zLR")
+        else:
+            cie = p + 4 - cie_id
+            if cie not in cies:
+                return None, f"the FDE at {p:#x} of .eh_frame does not follow its CIE"
+            has_lsda = cies[cie][1]
+            if record[16] != (4 if has_lsda else 0):
+                return None, f"the FDE at {p:#x} has {record[16]} bytes of augmentation data"
+            pc = (base + ef_off + p + 8 + struct.unpack_from("<i", record, 8)[0]) & 0xFFFFFFFF
+            lsda = ((base + ef_off + p + 17 + struct.unpack_from("<i", record, 17)[0]) & 0xFFFFFFFF
+                    if has_lsda else None)
+            fdes.append((pc, p, cie, record, lsda))
+        p += 4 + length
+    if any(ef[p:]):
+        return None, ".eh_frame has bytes after its terminator"
+
+    # What the index names, as the linker built it: the FDEs sorted by function (stably), one per function.
+    linked = sorted(fdes, key=lambda f: f[0])
+    named = [f for i, f in enumerate(linked) if i == 0 or f[0] != linked[i - 1][0]]
+    if [(f[0], base + ef_off + f[1]) for f in named] != index:
+        return None, "the index is not the FDEs sorted by function, one per function"
+
+    # The tables the unpacker makes: the CIEs, then the FDEs in index order.
+    expected = bytearray(tables)
+    out = bytearray()
+    cie_at = {}
+    for at, (record, _) in cies.items():
+        cie_at[at] = len(out)
+        out += record
+    fde_at = []
+    for pc, at, cie, record, lsda in linked:
+        r = bytearray(record)
+        q = len(out)
+        struct.pack_into("<I", r, 4, q + 4 - cie_at[cie])
+        struct.pack_into("<I", r, 8, (pc - (base + ef_off + q + 8)) & 0xFFFFFFFF)
+        if lsda is not None:
+            struct.pack_into("<I", r, 17, (lsda - (base + ef_off + q + 17)) & 0xFFFFFFFF)
+        fde_at.append(q)
+        out += r
+    out += bytes(ef_size - len(out))
+    expected[ef_off:ef_off + ef_size] = out
+    entries = [(f[0], base + ef_off + q) for f, q in zip(linked, fde_at)]
+    entries = [e for i, e in enumerate(entries) if i == 0 or e[0] != entries[i - 1][0]]
+    for i, (pc, fde) in enumerate(entries):
+        struct.pack_into("<II", expected, hdr_off + 12 + 8 * i, (pc - hdr_addr) & 0xFFFFFFFF,
+                         (fde - hdr_addr) & 0xFFFFFFFF)
+
+    # The form: the index zero, and the three fields of each FDE as distances.
+    form = bytearray(expected)
+    form[hdr_off + 12:hdr_off + 12 + 8 * count] = bytes(8 * count)
+    prev_end = prev_lsda = 0
+    for (pc, at, cie, record, lsda), q in zip(linked, fde_at):
+        struct.pack_into("<I", form, ef_off + q + 4, cie_at[cie] + 1)
+        struct.pack_into("<I", form, ef_off + q + 8, (pc - prev_end) & 0xFFFFFFFF)
+        prev_end = (pc + struct.unpack_from("<I", record, 12)[0]) & 0xFFFFFFFF
+        if lsda is not None:
+            struct.pack_into("<I", form, ef_off + q + 17, (lsda - prev_lsda) & 0xFFFFFFFF)
+            prev_lsda = lsda
+
+    try:
+        restored = eh_unfilter(form, hdr_addr, base)
+    except (AssertionError, struct.error, IndexError):
+        restored = None
+    if restored != expected:
+        return None, "the unpacker would not restore the tables"
+    # The same FDE for every function, the same CIEs.
+    def meaning(t, at):
+        record = t[at:at + 4 + struct.unpack_from("<I", t, at)[0]]
+        cie = at + 4 - struct.unpack_from("<I", record, 4)[0]
+        cie_record = t[cie:cie + 4 + struct.unpack_from("<I", t, cie)[0]]
+        pc = (base + at + 8 + struct.unpack_from("<i", record, 8)[0]) & 0xFFFFFFFF
+        tail = record[12:]
+        if cie_record[10:11] == b"L":
+            lsda = (base + at + 17 + struct.unpack_from("<i", record, 17)[0]) & 0xFFFFFFFF
+            tail = record[12:17] + lsda.to_bytes(4, "little") + record[21:]
+        return bytes(cie_record[4:]), pc, bytes(tail)
+    for i in range(count):
+        linked_fde = index[i][1] - base
+        loc, fde = struct.unpack_from("<ii", expected, hdr_off + 12 + 8 * i)
+        if ((hdr_addr + loc) & 0xFFFFFFFF != index[i][0]
+                or meaning(tables, linked_fde) != meaning(expected, (hdr_addr + fde - base) & 0xFFFFFFFF)):
+            return None, f"the unpacked index would not name the same FDE for {index[i][0]:#x}"
+    return bytes(form), None
+
+
+def eh_unfilter(form, hdr_addr, base):
+    """What the guest's unpacker does to format 1 after the LZ4 block (eh.c in bflat-airbender):
+    walks .eh_frame, restoring each FDE's CIE pointer, function address and LSDA pointer, and
+    writes the index entry of each function's first FDE."""
+    import struct
+
+    t = bytearray(form)
+    hdr_off = hdr_addr - base
+    eh_frame = (hdr_addr + 4 + struct.unpack_from("<i", t, hdr_off + 4)[0]) & 0xFFFFFFFF
+    ef_off = eh_frame - base
+    count, = struct.unpack_from("<I", t, hdr_off + 8)
+    p = ef_off
+    prev_end = prev_lsda = 0
+    n = 0
+    last_pc = None
+    while True:
+        length, = struct.unpack_from("<I", t, p)
+        if length == 0:
+            break
+        field, = struct.unpack_from("<I", t, p + 4)
+        if field:
+            cie = ef_off + field - 1
+            struct.pack_into("<I", t, p + 4, p + 4 - cie)
+            pc = (prev_end + struct.unpack_from("<I", t, p + 8)[0]) & 0xFFFFFFFF
+            struct.pack_into("<I", t, p + 8, (pc - (base + p + 8)) & 0xFFFFFFFF)
+            prev_end = (pc + struct.unpack_from("<I", t, p + 12)[0]) & 0xFFFFFFFF
+            if t[cie + 10] == ord("L"):
+                lsda = (prev_lsda + struct.unpack_from("<I", t, p + 17)[0]) & 0xFFFFFFFF
+                struct.pack_into("<I", t, p + 17, (lsda - (base + p + 17)) & 0xFFFFFFFF)
+                prev_lsda = lsda
+            if pc != last_pc:
+                struct.pack_into("<II", t, hdr_off + 12 + 8 * n, (pc - hdr_addr) & 0xFFFFFFFF,
+                                 (base + p - hdr_addr) & 0xFFFFFFFF)
+                n += 1
+                last_pc = pc
+        p += 4 + length
+    assert n == count
+    return t
+
 def rewrite_elf32(args):
-    """--nop-fences, --unsigned-muldiv, --unimp-system and --remove-eh on an ELF32 RISC-V image, in place in a copy of it.
+    """--nop-fences, --unsigned-muldiv, --unimp-system, --remove-eh and --pack-eh on an ELF32 RISC-V image, in place in a copy of it.
 
     Only words inside a sized function are instructions: ILC parks data in .text too, and a
     data word that happens to look like one of these instructions must keep its value. The
@@ -142,11 +419,11 @@ def rewrite_elf32(args):
                 end = data.index(0, strtab[4] + st_name)
                 yield data[strtab[4] + st_name:end].decode(), st_value, st_size, st_info & 0xF
 
-    def symbol(name):
+    def symbol(name, why="the linker script reserves the trampolines"):
         for sym_name, value, _, _ in symbols():
             if sym_name == name:
                 return value
-        sys.exit(f"patch_elf: --unsigned-muldiv: symbol {name} not found (the linker script reserves the trampolines)")
+        sys.exit(f"patch_elf: symbol {name} not found ({why})")
 
     STT_FUNC = 2
     functions = sorted((value, value + size) for _, value, size, kind in symbols() if kind == STT_FUNC and size > 0)
@@ -266,16 +543,80 @@ def rewrite_elf32(args):
             tramp += 4 * len(code)
             patched += 1
 
+    if args.remove_eh and args.pack_eh:
+        sys.exit("patch_elf: --remove-eh and --pack-eh are exclusive")
+    e_shstrndx, = struct.unpack_from("<H", data, 0x32)
+    shstrtab = sections[e_shstrndx][4]
+
+    def section_name(sh):
+        return data[shstrtab + sh[0]:data.index(0, shstrtab + sh[0])].decode()
+
+    e_phoff, = struct.unpack_from("<I", data, 0x1C)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 0x2A)
+
+    def load_segment(vaddr):
+        """The file offset of the program header of the PT_LOAD that starts at vaddr."""
+        for i in range(e_phnum):
+            p = e_phoff + i * e_phentsize
+            p_type, _, p_vaddr = struct.unpack_from("<III", data, p)
+            if p_type == 1 and p_vaddr == vaddr:
+                return p
+        sys.exit(f"patch_elf: --pack-eh: no load segment starts at {vaddr:#x}")
+
+    packed_note = ""
+    if args.pack_eh:
+        why = "the linker script places the unwind tables and reserves .eh_pack"
+        ram_start = symbol("__eh_ram_start", why)
+        ram_end = symbol("__eh_ram_end", why)
+        rom_limit = symbol("__rom_limit", why)
+        tables = bytearray(ram_end - ram_start)
+        eh = [(i, sh) for i, sh in enumerate(sections) if section_name(sh) in EH_SECTIONS and sh[1] == 1]
+        for _, sh in eh:
+            if not ram_start <= sh[3] <= sh[3] + sh[5] <= ram_end:
+                sys.exit(f"patch_elf: --pack-eh: {section_name(sh)} is not within __eh_ram_start..__eh_ram_end")
+            tables[sh[3] - ram_start:sh[3] - ram_start + sh[5]] = data[sh[4]:sh[4] + sh[5]]
+        hdr = [sh for _, sh in eh if section_name(sh) == ".eh_frame_hdr"]
+        ef = [sh for _, sh in eh if section_name(sh) == ".eh_frame"]
+        form, reason = (eh_filter(tables, hdr[0][3], ef[0][3] - ram_start, ef[0][5], ram_start)
+                        if hdr and ef and hdr[0][3] == ram_start else (None, "no .eh_frame_hdr at __eh_ram_start"))
+        if form is None:
+            print(f"patch_elf: --pack-eh: the unwind tables are packed as linked: {reason}")
+            form, layout = bytes(tables), 0
+        else:
+            layout = 1
+        block = lz4_compress(form)
+        pack = struct.pack("<III", len(block), len(tables), layout) + block
+        pack += bytes(-len(pack) % 4)
+        found = [(i, sh) for i, sh in enumerate(sections) if section_name(sh) == ".eh_pack"]
+        if not found:
+            sys.exit("patch_elf: --pack-eh: no .eh_pack section (the linker script reserves it)")
+        i, sh = found[0]
+        if len(pack) > sh[5]:
+            sys.exit(f"patch_elf: --pack-eh: the tables take {len(pack)} bytes packed, .eh_pack has {sh[5]}")
+        if sh[3] + len(pack) > rom_limit:
+            sys.exit(f"patch_elf: --pack-eh: the image ends at {sh[3] + len(pack):#x}, past the ROM "
+                     f"({rom_limit:#x}): it does not fit")
+        data[sh[4]:sh[4] + len(pack)] = pack
+        struct.pack_into("<I", data, e_shoff + i * e_shentsize + 20, len(pack))  # sh_size
+        segment = load_segment(sh[3])
+        struct.pack_into("<II", data, segment + 16, len(pack), len(pack))  # p_filesz, p_memsz
+        # The tables become SHT_NOBITS: objcopy -O binary leaves them out of the flat image, and
+        # their RAM keeps its addresses but loads nothing.
+        for j, _ in eh:
+            struct.pack_into("<I", data, e_shoff + j * e_shentsize + 4, 8)  # SHT_NOBITS
+        if eh:
+            struct.pack_into("<I", data, load_segment(ram_start) + 16, 0)  # p_filesz
+        packed_note = (f"; unwind tables packed (format {layout}): {len(tables)} bytes to {len(pack)}, "
+                       f"the image ends at {sh[3] + len(pack):#x}")
+
     removed = 0
     if args.remove_eh:
         # The unwind tables become SHT_NOBITS: they keep their addresses, but
-        # objcopy -O binary leaves them out of the flat image, which a
-        # linker script that places them last in the ROM ends without them.
-        e_shstrndx, = struct.unpack_from("<H", data, 0x32)
-        shstrtab = sections[e_shstrndx][4]
+        # objcopy -O binary leaves them out of the flat image, which ends
+        # without them when nothing in it comes after them (a linker script
+        # that places them last in the ROM, or in RAM).
         for i, sh in enumerate(sections):
-            end = data.index(0, shstrtab + sh[0])
-            if data[shstrtab + sh[0]:end].decode() in EH_SECTIONS and sh[1] == 1:  # SHT_PROGBITS
+            if section_name(sh) in EH_SECTIONS and sh[1] == 1:  # SHT_PROGBITS
                 struct.pack_into("<I", data, e_shoff + i * e_shentsize + 4, 8)  # SHT_NOBITS
                 removed += 1
 
@@ -283,7 +624,7 @@ def rewrite_elf32(args):
     print(f"elf32 rewrites: {fences} fence(s) to NOP, {patched} signed mul/div moved out of line, "
           f"{unimps} system instruction(s) to UNIMP; "
           f"{skipped} matching word(s) outside any function left untouched; "
-          f"{removed} unwind table section(s) dropped")
+          f"{removed} unwind table section(s) dropped{packed_note}")
 
 
 def fix_init_array(args, elf):
@@ -674,7 +1015,7 @@ if ident[:4] == b"\x7fELF" and ident[4] == 1:
                    if (value is True or (isinstance(value, list) and value)) and name not in ELF32_PASSES]
     if unsupported:
         sys.exit(f"patch_elf: an ELF32 image takes only --nop-fences, --unsigned-muldiv, --unimp-system, "
-                 f"--unimp-csr and --remove-eh, not: "
+                 f"--unimp-csr, --remove-eh and --pack-eh, not: "
                  + ", ".join("--" + name.replace("_", "-") for name in unsupported))
     rewrite_elf32(args)
     print("ELF file postprocessed")

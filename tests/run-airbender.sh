@@ -5,7 +5,11 @@
 #   hello   prints its line through the UART and ends as a success;
 #   keccak  publishes keccak256 of its input in x10-x17;
 #   fail    ends as a failure, which the simulator rejects;
-#   rev8    checks word reversal and sign extension on halfwords.
+#   rev8    checks word reversal and sign extension on halfwords;
+#   eh      catches, filters, rethrows and recovers from exceptions, with the
+#           unwind tables the platform keeps (packed by patch_elf --pack-eh,
+#           with a bflat-airbender that packs them), prints the steps it got
+#           through and ends as a success.
 # The simulator treats any self-jump as the end of a run, and reports the
 # cycle limit only in its output, so both are checked here.
 set -euo pipefail
@@ -58,6 +62,12 @@ if run rev8 "$work_dir/empty.hex" && finished rev8; then
     echo "rev8: OK"
 else
     echo "rev8: FAILED"; cat "$work_dir/rev8.log"; status=1
+fi
+
+if run eh "$work_dir/empty.hex" && finished eh && grep -q 'UART: `eh: 15' "$work_dir/eh.log"; then
+    echo "eh: OK ($(grep -o 'Cycles: [0-9]*' "$work_dir/eh.log"))"
+else
+    echo "eh: FAILED"; cat "$work_dir/eh.log"; status=1
 fi
 
 if run fail "$work_dir/empty.hex"; then
