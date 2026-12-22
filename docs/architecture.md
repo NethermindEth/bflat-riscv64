@@ -345,7 +345,7 @@ The steps of each platform:
 | `zisk` | `patch_elf --fix-init-array --fix-tdata --trim-bss`, plus `--remove-eh` without unwind tables and `--print-fn-boundaries` with `-v` |
 | `zisk_sim`, `openvm` | none |
 | `sp1` | `patch_elf --nop-fences --nop-zero-words` |
-| `airbender` | `patch_elf --nop-fences --unsigned-muldiv --unimp-system --unimp-csr 0xc22`, then `flat_image --suffix .bin`, then `flat_image --suffix .text --section .text` |
+| `airbender` | `patch_elf --nop-fences --unsigned-muldiv --unimp-system --unimp-csr 0xc22`, plus `--pack-eh` with unwind tables or `--remove-eh` without, then `flat_image --suffix .bin`, then `flat_image --suffix .text --section .text` |
 
 Each `patch_elf` pass is a small, self-contained rewrite. It fixes one
 known behaviour of a loader or a decoder:
@@ -355,6 +355,7 @@ known behaviour of a loader or a decoder:
 | `--fix-init-array` | 64 | Forces `.init_array` to `SHT_PROGBITS`, alignment 8 | Otherwise the ZisK loader skips the section and module initialisers never run |
 | `--fix-tdata` | 64 | Adds `ALLOC \| WRITE \| TLS` flags, alignment ≥ 8 | Without the TLS bit the loader leaves `.tdata` out; the TLS shim then sees zero bytes |
 | `--remove-eh` | 64, 32 | Drops `.dotnet_eh_table`, `.eh_frame_hdr`, `.eh_frame`; on ELF32 it makes them `SHT_NOBITS`, so the flat image leaves them out | Only without unwind tables. The unwinder reads these tables, so this pass gives a smaller image and no exception handling |
+| `--pack-eh` | 32 | Packs `.eh_frame_hdr`, `.eh_frame` and `.dotnet_eh_table`, which the linker script links to run from RAM (`__eh_ram_start`…`__eh_ram_end`), into the `.eh_pack` section it reserves in the ROM: three words (the packed size, the unpacked size, the format), then an LZ4 block. Then it makes the tables `SHT_NOBITS`, with no file bytes in their segment, so the flat image leaves them out. Fails if the image then ends past `__rom_limit` | Only a `throw` reads the tables, so the ROM holds them packed and the platform unpacks them into RAM the first time the runtime looks a frame up (Airbender's `eh.c`). Format 1 puts `.eh_frame` in the order of the index, writes the FDEs' CIE pointers, function addresses and LSDA pointers as distances that repeat, and zeroes the index, which the platform rebuilds as it restores the FDEs: the Nethermind guest's 329 KB pack to 56 KB. The pass first checks, on the image's own tables, that the platform's unpacking, which it runs in Python, gives the unwinder the same FDE for every function, and packs the tables as linked (format 0) if not |
 | `--trim-bss` | 64 | Removes the `.bss` section header | Linker scripts already provide explicit heap symbols; without `.bss`, the prover does not account for that region |
 | `--nop-zero-words` | 64 | Rewrites to NOP the alignment padding between functions in `.text` | ILC pads with a zero word (no encoding) or `c.nop` (compressed); SP1 rejects both when it transpiles the whole segment |
 | `--print-fn-boundaries` | 64 | Prints the function boundaries (EH, symbol table, objdump, and the size it uses) | Debugging of the passes |
@@ -364,11 +365,12 @@ known behaviour of a loader or a decoder:
 | `--unimp-csr <n>` | 32 | With `--unimp-system`, also rewrites to UNIMP each access of CSR `<n>` | The decoder does not know it; for example `vlenb` (`0xc22`), which libunwind reads |
 
 An ELF32 image gets only the passes that rewrite instruction words, and
-`--remove-eh`, on the bytes of the file. The reason is that the flat image
-of a riscv32 zkVM is the load segments as linked. `--remove-eh` changes only
-the section types there, so the tables shrink the flat image only when the
-linker script places them last in the ROM, as Airbender's does. `--split-code-data` also exists, but no
-platform uses it.
+`--remove-eh` and `--pack-eh`, on the bytes of the file. The reason is that
+the flat image of a riscv32 zkVM is the load segments as linked. The two
+change only the section types there (and `--pack-eh` the bytes of
+`.eh_pack`), so the tables leave the flat image only when nothing in it
+comes after them: Airbender's linker script links them to RAM, after
+`.bss`. `--split-code-data` also exists, but no platform uses it.
 
 ## Stage 4 — ISA checks
 
@@ -452,5 +454,7 @@ exception. Optionally, a `ZkvmThrow` handler of the program gets the throw
 `--remove-eh` selects this build. The conditions then see `eh: failfast`,
 `rhp` wraps `RhpThrowEx`, and the post-link steps of `zisk` and `airbender`
 remove the tables. A platform with `"unwind": false` always builds this
-way. On Airbender the tables take about half a MiB of the 4 MiB ROM, so a
-large guest builds with `--remove-eh`.
+way. On Airbender the tables would take about a third of a MiB of the 4 MiB
+ROM, so the ROM holds them packed (`--pack-eh`, about a sixth of that), and
+the guest unpacks them into RAM the first time the runtime looks a frame up:
+a guest that throws pays for it once, 2.4M cycles on the Nethermind guest.

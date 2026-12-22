@@ -12,7 +12,7 @@ package="${BFLAT_AIRBENDER:?set BFLAT_AIRBENDER to a directory with the bflat-ai
 out="${OUT:?set OUT to the output directory}"
 mkdir -p "$out"
 
-for guest in hello keccak fail rev8; do
+for guest in hello keccak fail rev8 eh; do
     options=()
     if [ "$guest" = rev8 ]; then options+=(--codegenopt JitZkRev8=1); fi
     bflat build --arch riscv32 --os linux --stdlib dotnet --libc airbender \
