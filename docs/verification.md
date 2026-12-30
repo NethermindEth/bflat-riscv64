@@ -135,7 +135,8 @@ For a pull request from a branch of this repository:
    (`.github/scripts/run-bflat-ts.sh`). Then it waits for the run. The
    summary of the job has a link to the run of bflat-ts.
 3. When `simple` passes, the three jobs "bflat-ts (part N of 3)" start the
-   parts of the full suite in the same way, one after another.
+   parts of the full suite in the same way, one after another. A test that
+   fails in a part fails its job.
 
 The runs belong to bflat-ts, because bflat-ts has the secrets of
 zk-testing. This repository starts the workflow of bflat-ts with the token
