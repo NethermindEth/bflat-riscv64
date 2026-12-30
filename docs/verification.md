@@ -68,7 +68,7 @@ unless the table gives a different rule.
 | Build RISC-V64 on Ubuntu 26.04 | The reusable workflow `build-image.yml`: a matrix of two legs, below. Each builds the modules and bflat, builds the Docker image, runs `bflat --info`, the linux-x64 smoke test, a smoke build for `zisk`, `zisk_sim`, `sp1` and `openvm`, and the unaligned-access check, and pushes the image to GHCR (see the tags below) |
 | Run the Airbender guests | Runs the guests of the riscv32 leg on the Airbender v3 simulator (`AIRBENDER_COMMIT`) |
 | bflat-ts (simple) | Pull requests only: the `simple` test of bflat-ts with the image of the pull request. A failed test fails the job |
-| bflat-ts | Pull requests only, after `simple` passes: the full bflat-ts suite with the same image. The job fails when the run fails; a failed test shows in the run of bflat-ts, not in this job |
+| bflat-ts (part 1, 2 and 3 of 3) | Pull requests only, after `simple` passes: the full bflat-ts suite with the same image, in three jobs one after another, because the whole suite takes longer than the six hours of a job. A job fails when the run fails; a failed test shows in the run of bflat-ts, not in this job |
 
 The two legs of the build matrix:
 
@@ -134,8 +134,8 @@ For a pull request from a branch of this repository:
    bflat-ts with that image, the `simple` test and `require_pass`
    (`.github/scripts/run-bflat-ts.sh`). Then it waits for the run. The
    summary of the job has a link to the run of bflat-ts.
-3. When `simple` passes, the job "bflat-ts" starts the full suite in the
-   same way.
+3. When `simple` passes, the three jobs "bflat-ts (part N of 3)" start the
+   parts of the full suite in the same way, one after another.
 
 The runs belong to bflat-ts, because bflat-ts has the secrets of
 zk-testing. This repository starts the workflow of bflat-ts with the token

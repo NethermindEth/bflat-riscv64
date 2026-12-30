@@ -6,6 +6,7 @@
 # Usage: run-bflat-ts.sh <image> [<test>]
 # With a test, every test of the run must pass (require_pass).
 # BFLAT_RISCV32_IMAGE, when set, is the image for the riscv32 target.
+# BFLAT_TS_PART, when set, is the part of the suite to run instead of all of it.
 set -eu
 
 image=$1
@@ -20,13 +21,18 @@ fi
 if [ -n "$test" ]; then
     set -- "$@" -f "inputs[test]=$test" -f "inputs[require_pass]=true"
 fi
+part=${BFLAT_TS_PART:-}
+if [ -n "$part" ]; then
+    set -- "$@" -f "inputs[part]=$part"
+fi
+what=${test:-${part:+part $part}}
 run=$(gh api -X POST repos/NethermindEth/bflat-ts/actions/workflows/compiler-tests.yml/dispatches \
     "$@" --jq .workflow_run_id)
 [ -n "$run" ]
 
 url=https://github.com/NethermindEth/bflat-ts/actions/runs/$run
-echo "bflat-ts${test:+ ($test)}: $url"
-echo "bflat-ts${test:+ ($test)}: $url" >> "$GITHUB_STEP_SUMMARY"
+echo "bflat-ts${what:+ ($what)}: $url"
+echo "bflat-ts${what:+ ($what)}: $url" >> "$GITHUB_STEP_SUMMARY"
 
 # The run's API pages lag behind the dispatch: right after it, and now and
 # then later, they answer 404 or fail for a while. Every query is retried
