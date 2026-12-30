@@ -278,7 +278,7 @@ jobs:
   # workflow of bflat-ts, started with BFLAT_TS_TOKEN (Actions: read and write
   # on bflat-ts), so the secrets of zk-testing stay in bflat-ts. The simple
   # test goes first: a broken image then fails in minutes and does not take the
-  # host for the two hours of the suite.
+  # host for the hours of the suite.
   bflat_ts_simple:
     needs: build_riscv64
     if: github.event_name == 'pull_request' && needs.build_riscv64.outputs.image != ''
@@ -297,18 +297,27 @@ jobs:
           BFLAT_IMAGE: ${{ needs.build_riscv64.outputs.image }}
         run: .github/scripts/run-bflat-ts.sh "$BFLAT_IMAGE" bflat-ts/simple
 
+  # The whole suite takes over six hours, the limit of a job here, so each part
+  # has a job that starts it and waits for it.
   bflat_ts:
     needs: [build_riscv64, bflat_ts_simple]
+    strategy:
+      # One at a time: zk-testing has the memory for one run.
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     runs-on: ubuntu-latest
-    name: bflat-ts
+    name: bflat-ts (part ${{ matrix.part }} of 3)
     permissions:
       contents: read
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Run the bflat-ts suite
+      - name: Run the part of the bflat-ts suite
         env:
+          BFLAT_TS_PART: ${{ matrix.part }}
           GH_TOKEN: ${{ secrets.BFLAT_TS_TOKEN }}
           BFLAT_RISCV32_IMAGE: ${{ needs.build_riscv64.outputs.image_riscv32 }}
           BFLAT_IMAGE: ${{ needs.build_riscv64.outputs.image }}
